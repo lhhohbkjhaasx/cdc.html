@@ -1,0 +1,13 @@
+# 运行时缓存与日志，不入库
+.weather_cache.json
+.weather_cache.json.tmp
+.report_check.json
+.report_resp.json
+.serve_error.log
+
+# 爬虫下载的周报 PDF（体积大，本地保留即可）
+reports/
+
+# 备份与临时文件
+*.bak
+__pycache__/
