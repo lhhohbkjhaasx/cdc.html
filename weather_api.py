@@ -43,6 +43,98 @@ CITIES = [
     ("南宁", "101300101", "华南"),
 ]
 
+# Open-Meteo 全球可达备用源（GitHub Actions 海外 runner 访问 weather.com.cn 可能失败时回退）
+CITY_COORDS = {
+    "北京": (39.9042, 116.4074), "天津": (39.0842, 117.2009),
+    "石家庄": (38.0428, 114.5149), "太原": (37.8706, 112.5489),
+    "哈尔滨": (45.8038, 126.5350), "沈阳": (41.8057, 123.4315),
+    "西安": (34.3416, 108.9398), "兰州": (36.0611, 103.8343),
+    "乌鲁木齐": (43.8256, 87.6168), "成都": (30.5728, 104.0668),
+    "重庆": (29.5630, 106.5516), "昆明": (25.0389, 102.7183),
+    "武汉": (30.5928, 114.3055), "长沙": (28.2282, 112.9388),
+    "郑州": (34.7466, 113.6253), "上海": (31.2304, 121.4737),
+    "南京": (32.0603, 118.7969), "杭州": (30.2741, 120.1551),
+    "广州": (23.1291, 113.2644), "深圳": (22.5431, 114.0579),
+    "南宁": (22.8170, 108.3665),
+}
+
+# WMO 天气代码 → 中文天气现象（与中国天气网口径尽量对齐，供感冒指数估算）
+WMO_WEATHER = {
+    0: "晴", 1: "晴", 2: "多云", 3: "阴",
+    45: "雾", 48: "雾",
+    51: "小雨", 53: "小雨", 55: "中雨", 56: "冻雨", 57: "冻雨",
+    61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨",
+    71: "小雪", 73: "中雪", 75: "大雪", 77: "小雪",
+    80: "小雨", 81: "中雨", 82: "大雨", 85: "小雪", 86: "中雪",
+    95: "雷阵雨", 96: "雷阵雨", 99: "雷阵雨",
+}
+_WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+_WIND_DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
+
+
+def wind_dir_cn(deg):
+    return _WIND_DIRS[int((deg + 22.5) // 45) % 8]
+
+
+def wind_level_kmh(kmh):
+    for lv, b in enumerate([1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118]):
+        if kmh < b:
+            return lv
+    return 12
+
+
+def cn_day_label(dt, offset):
+    special = "今天" if offset == 0 else "明天" if offset == 1 else \
+        "后天" if offset == 2 else _WEEKDAY_CN[dt.weekday()]
+    return f"{dt.day}日（{special}）"
+
+
+def fetch_all_openmeteo():
+    """Open-Meteo 备用源：海外 runner 访问 weather.com.cn 失败时兜底，输出结构与主源一致。"""
+    results = []
+    for name, _code, region in CITIES:
+        lat, lon = CITY_COORDS[name]
+        url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+               f"&daily=weathercode,temperature_2m_max,temperature_2m_min,"
+               f"relative_humidity_2m_max,windspeed_10m_max,winddirection_10m_dominant"
+               f"&timezone=Asia%2FShanghai&forecast_days=7")
+        try:
+            obj = json.loads(get_utf8(url, timeout=30))
+        except Exception as e:
+            print(f"Open-Meteo 跳过 {name}：{e}", file=sys.stderr)
+            continue
+        daily = obj.get("daily") or {}
+        times = daily.get("time") or []
+        if not times:
+            continue
+        day_list = []
+        for i, ds in enumerate(times):
+            try:
+                dt = datetime.strptime(ds, "%Y-%m-%d")
+                wc = daily["weathercode"][i]
+                weather = WMO_WEATHER.get(wc, "晴")
+                high = float(daily["temperature_2m_max"][i])
+                low = float(daily["temperature_2m_min"][i])
+                hum = float(daily["relative_humidity_2m_max"][i])
+                wl = wind_level_kmh(float(daily["windspeed_10m_max"][i]))
+                wind_str = f"{wind_dir_cn(float(daily['winddirection_10m_dominant'][i]))} {wl}级"
+            except (KeyError, TypeError, ValueError):
+                continue
+            calc = score_index(low, high, weather, wl, hum, False)
+            day_list.append({
+                "label": cn_day_label(dt, i), "weather": weather,
+                "high": round(high), "low": round(low),
+                "humidity": round(hum), "wind": wind_str,
+                "index": calc["index"], "level": calc["level"],
+                "label2": calc["label"], "color": calc["color"],
+            })
+        if day_list:
+            results.append({"name": name, "region": region, "days": day_list})
+        time.sleep(0.05)
+    if not results:
+        raise RuntimeError("Open-Meteo 备用源也全部抓取失败")
+    return results
+
 
 def get_utf8(url, referer=None, timeout=15, binary=False):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -202,7 +294,8 @@ def fetch_all():
             })
         results.append({"name": name, "region": region, "days": day_list})
     if not results:
-        raise RuntimeError("全部城市抓取失败")
+        print("中国天气网全部失败，回退 Open-Meteo 全球源", file=sys.stderr)
+        return fetch_all_openmeteo()
     return results
 
 
