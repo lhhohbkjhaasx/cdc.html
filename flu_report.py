@@ -199,7 +199,7 @@ def parse_ili_sentence(sent):
     if len(refs) != 3:
         raise ParseError("ILI 对比年份不足 3 个：%s" % refs)
     if set(refs) != {"y2023", "y2024", "y2025"}:
-        print("提示：ILI 对比年份为 %s（页面脚本按 y2023/y2024/y2025 取数）"
+        print("提示：ILI 对比年份为 %s（页面按数据实际年份动态渲染）"
               % ",".join(sorted(refs)), file=sys.stderr)
     return value, prev, refs
 
@@ -307,6 +307,24 @@ def parse_cn_date(s):
     if not m:
         raise ParseError("无法解析日期：%s" % s)
     return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def parse_month_range(text, label):
+    """解析「（2026年11月29日-12月5日）」这类统计区间，返回 (d1, d2)。
+
+    同日跨月的写法有「D日-M月D日」和「M月D日-M月D日」两种，起止的日号也未必带「日」，
+    因此年/月/日都设为可选，缺省时沿用起始日期的年与月。
+    """
+    m = re.search(
+        r"（(\d{4})年(\d{1,2})月(\d{1,2})日?\s*[-－—–~]\s*(?:(\d{4})年)?(?:(\d{1,2})月)?(\d{1,2})日）",
+        text)
+    if not m:
+        raise ParseError("%s未找到统计区间" % label)
+    d1 = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    d2 = datetime.date(int(m.group(4)) if m.group(4) else d1.year,
+                       int(m.group(5)) if m.group(5) else d1.month,
+                       int(m.group(6)))
+    return d1, d2
 
 
 def parse_resistance(flat_pages, period):
@@ -449,14 +467,19 @@ def parse_human(flat_pages):
     m = re.search(r"其中(H\d+N\d+)亚型的([A-Za-z0-9/.]+)类似毒株为重点关注病毒", text)
     focus = "%s亚型的 %s 类似毒株" % (m.group(1), m.group(2)) if m else ""
 
-    m = re.search(r"(本周[^。]{0,60}人感染新亚型[^。]{0,40}。)", text)
+    # WHO 通报句措辞每期都可能变（如「本周，WHO 发布正式报告人感染H5N1 2例、H9N2 6例」），
+    # 因此只锚定「本周 + WHO/世界卫生组织」这一句，不再要求出现固定短语。
+    m = re.search(r"(本周[^。]{0,80}?(?:WHO|世界卫生组织)[^。]{0,200}?。)", text)
+    if not m:
+        m = re.search(r"((?:WHO|世界卫生组织)[^。]{0,200}?。)", text)
     if not m:
         raise ParseError("未找到 WHO 人感染新亚型流感通报句")
     sent = m.group(1)
     if "未通报" in sent and "病例" in sent:
         who = "本周 WHO 未通报人感染新亚型流感病例"
     else:
-        who = sent.rstrip("。").replace("本周，", "本周 ")
+        who = sent.rstrip("。").replace("本周，", "本周 ").replace("本周：", "本周 ")
+        who = re.sub(r"(H\d+N\d+)(\d+例)", r"\1 \2", who)   # H5N12例 → H5N1 2例
 
     if not focus:
         raise ParseError("未找到重点关注病毒")
@@ -467,12 +490,18 @@ def parse_avian(flat_pages, tables_pages):
     idx = page_index(flat_pages, "世界动物卫生组织共通报", 12)
     text = flat_pages[idx]
 
-    m = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日[-－](\d{4}年)?(\d{1,2})月(\d{1,2})日", text)
+    # 统计区间写法每期可能不同（「12月6-12日」「12月6日-12月12日」「…-次年1月2日」），
+    # 因此把「月/日」都设为可选，只要求形如「XXXX年M月D日? — [年]?[月]?D日」
+    m = re.search(
+        r"(\d{4})年(\d{1,2})月(\d{1,2})日?\s*[-－—–~至]\s*(?:(\d{4})年)?(?:(\d{1,2})月)?(\d{1,2})日",
+        text)
     if not m:
         raise ParseError("动物禽流感未找到统计区间")
     year = int(m.group(1))
     d1 = datetime.date(year, int(m.group(2)), int(m.group(3)))
-    d2 = datetime.date(int(m.group(4)[:4]) if m.group(4) else year, int(m.group(5)), int(m.group(6)))
+    d2 = datetime.date(int(m.group(4)) if m.group(4) else year,
+                       int(m.group(5)) if m.group(5) else int(m.group(2)),
+                       int(m.group(6)))
     period = range_label(d1, d2)
 
     m = re.search(r"世界动物卫生组织共通报(\d+)起", text)
@@ -480,50 +509,49 @@ def parse_avian(flat_pages, tables_pages):
         raise ParseError("动物禽流感未找到通报起数")
     events = int(m.group(1))
 
-    table = None
-    for tbl in tables_pages[idx]:
-        for row in tbl:
-            if any(despace(c or "").upper().startswith("H5") for c in row):
-                table = tbl
-                break
-        if table:
+    # 表 4 常跨页（首页列出前半国家，续页才出现「合计」行），
+    # 因此从本期页起连续向后收集，直到拿到合计行。
+    subtypes = None
+    countries, totals, col_sums = [], None, None
+    for pi in range(idx, min(idx + 3, len(tables_pages))):
+        for tbl in tables_pages[pi]:
+            for row in tbl:
+                cells = [despace(c or "") for c in row]
+                if not any(cells):
+                    continue
+                if any(c.upper().startswith("H5") for c in cells):
+                    if subtypes is None:
+                        types = [c for c in cells[1:] if c and c != "合计"]
+                        subtypes = types or None
+                    continue
+                name = cells[0]
+                if not name or name in ("国家/地区", "感染禽流感的亚型"):
+                    continue
+                if not subtypes:
+                    continue
+                vals = []
+                for cell in cells[1:1 + len(subtypes)]:
+                    vals.append(int(cell) if cell.isdigit() else 0)
+                vals += [0] * (len(subtypes) - len(vals))
+                if name == "合计":
+                    totals = vals
+                else:
+                    countries.append(name)
+                    if col_sums is None:
+                        col_sums = [0] * len(vals)
+                    for i, v in enumerate(vals):
+                        col_sums[i] += v
+        if totals is not None and countries:
             break
-    if not table:
-        raise ParseError("未找到表 3（家禽/动物疫情）")
 
-    header, hdr_rows = None, []
-    for i, row in enumerate(table):
-        cells = [despace(c or "") for c in row]
-        if any(c.upper().startswith("H5") for c in cells):
-            header, hdr_rows = cells, table[i + 1:]
-            break
-    subtypes = [c for c in header[1:] if c and c != "合计"]
     if not subtypes:
         raise ParseError("表 3 未解析到亚型列")
-
-    countries, totals, col_sums = [], None, [0] * len(subtypes)
-    for row in hdr_rows:
-        name = despace(row[0] if row else "")
-        if not name:
-            continue
-        vals = []
-        for cell in row[1:1 + len(subtypes)]:
-            cell = despace(cell or "")
-            vals.append(int(cell) if cell.isdigit() else 0)
-        vals += [0] * (len(subtypes) - len(vals))
-        if name == "合计":
-            totals = vals
-            continue
-        countries.append(name)
-        for i, v in enumerate(vals):
-            col_sums[i] += v
-
     if totals is None:
         raise ParseError("表 3 缺少合计行")
     if totals != col_sums:
         raise ParseError("表 3 合计行与逐国求和不一致")
     if sum(col_sums) != events:
-        raise ParseError("表 3 三列之和(%d)≠通报起数(%d)" % (sum(col_sums), events))
+        raise ParseError("表 3 各列之和(%d)≠通报起数(%d)" % (sum(col_sums), events))
 
     inner = "、".join("%s %d起" % (sub, n) for sub, n in zip(subtypes, totals) if n > 0)
     note = "WOAH 共通报%d起高致病性禽流感动物疫情事件（%s），涉及%s。" % (
@@ -625,16 +653,14 @@ def parse_hk(flat_pages):
     idx = page_index(flat_pages, "中国香港（", 16)
     text = flat_pages[idx] + (flat_pages[idx + 1] if idx + 1 < len(flat_pages) else "")
 
-    m = re.search(r"（(\d{4})年(\d{1,2})月(\d{1,2})[-－](\d{1,2})日）", text)
-    if not m:
-        raise ParseError("香港监测未找到统计区间")
-    d1 = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    d2 = datetime.date(d1.year, d1.month, int(m.group(4)))
+    d1, d2 = parse_month_range(text, "香港监测")
 
     m1 = re.search(r"定点普通科诊所呈报的ILI平均比例是([\d.]+)‰，[^，。]*前一周的([\d.]+)‰", text)
     m2 = re.search(r"定点私家医生所报告的ILI平均比例为([\d.]+)‰，[^，。]*前一周的([\d.]+)‰", text)
     m3 = re.search(r"本周收集(\d+)份呼吸道样本，检出(\d+)份（([\d.]+)%）流感阳性样本，已分型的流感阳性样本包括(\d+)份（(\d+)%）A\(H1\)、(\d+)份（(\d+)%）A\(H3\)和(\d+)份（(\d+)%）B型流感", text)
-    m4 = re.search(r"主要诊断为流感的入院率为([\d.]+)[^，。]*，[^，。]*前一周的([\d.]+)[^，。]*，低于([\d.]+)的基线水平", text)
+    # 与基线的关系可能是「低于/高于/持平于」，不能写死为某一种
+    m4 = re.search(r"主要诊断为流感的入院率为([\d.]+)[^，。]*，[^，。]*?前一周的([\d.]+)[^，。]*?，"
+                   r"(?:低于|高于|持平于|处于|相当于)([\d.]+)的基线水平", text)
     m5 = re.search(r"本周收到(\d+)起在学校/院舍发生的流感样疾病暴发的报告（共影响(\d+)人），对比上周的(\d+)起[^（]*（共影响(\d+)人）", text)
     mb = re.search(r"高于([\d.]+)%的基线水平", text)
     if not (m1 and m2 and m3 and m4 and m5):
@@ -665,27 +691,30 @@ def parse_tw(flat_pages):
     idx = page_index(flat_pages, "中国台湾（", 18)
     text = flat_pages[idx]
 
-    m = re.search(r"（(\d{4})年(\d{1,2})月(\d{1,2})[-－](\d{1,2})日）", text)
-    if not m:
-        raise ParseError("台湾监测未找到统计区间")
-    d1 = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    d2 = datetime.date(d1.year, d1.month, int(m.group(4)))
+    d1, d2 = parse_month_range(text, "台湾监测")
 
     m1 = re.search(r"社区流感病毒以(A\(H1N1\)pdm09)为主", text)
-    m2 = re.search(r"本周门急诊就诊合计(\d+)人次，较前一周下降([\d.]+)%；[^。]*已脱离流行期", text)
+    m2 = re.search(r"门急诊就诊合计(\d+)人次，较前一周(下降|上升|增加|减少)([\d.]+)%", text)
     m3 = re.search(r"累计(\d+)例流感并发重症，其中(\d+)例死亡", text)
     m4 = re.search(r"其中H1N1占([\d.]+)%", text)
     m5 = re.search(r"本季重症病例中([\d.]+)%未接种本季流感疫苗", text)
-    if not (m1 and m2 and m3 and m4 and m5):
+    # 台湾部分每期详略不同（有的期只给优势毒株与累计重症，不给门急诊/疫苗接种），
+    # 因此只硬性要求这两项，其余缺什么就不显示什么，绝不补造。
+    if not (m1 and m3):
         raise ParseError("台湾监测关键字段解析失败")
 
-    items = [
-        {"k": "社区优势毒株", "v": "%s 为主" % m1.group(1), "sub": "LARS 监测 H1N1 占 %s%%" % m4.group(1)},
-        {"k": "门急诊类流感", "v": "%s 人次" % format(int(m2.group(1)), ","),
-         "sub": "较前一周下降 %s%%，已脱离流行期" % m2.group(2)},
-        {"k": "本流感季重症", "v": "%s 例" % m3.group(1),
-         "sub": "其中 %s 例死亡 · %s%% 未接种本季疫苗" % (m3.group(2), m5.group(1))},
-    ]
+    items = [{"k": "社区优势毒株", "v": "%s 为主" % m1.group(1),
+              "sub": ("LARS 监测 H1N1 占 %s%%" % m4.group(1)) if m4 else ""}]
+    if m2:
+        sub = "较前一周%s%s%%" % (m2.group(2), m2.group(3))
+        if "已脱离流行期" in text:
+            sub += "，已脱离流行期"
+        items.append({"k": "门急诊类流感", "v": "%s 人次" % format(int(m2.group(1)), ","), "sub": sub})
+    sub_severe = "其中 %s 例死亡" % m3.group(2)
+    if m5:
+        sub_severe += " · %s%% 未接种本季疫苗" % m5.group(1)
+    items.append({"k": "本流感季重症", "v": "%s 例" % m3.group(1), "sub": sub_severe})
+
     return {"week": week_label(d2), "asOf": range_label(d1, d2), "items": items}
 
 
