@@ -331,19 +331,54 @@ def parse_resistance(flat_pages, period):
     idx = page_index(flat_pages, "神经氨酸酶抑制剂敏感性降低", 2)
     text = flat_pages[idx]
 
-    m = re.search(r"分别有([\d.]+)%（(\d+)/(\d+)）和([\d.]+)%（(\d+)/(\d+)）对神经氨酸酶抑制剂敏感性降低", text)
+    m = re.search(r"分别有(.+?)对神经氨酸酶抑制剂敏感性降低", text)
     if not m:
-        raise ParseError("耐药性分析未找到「分别有 x%（a/b）和 y%（c/d）」表述")
-    h3 = (int(m.group(2)), int(m.group(3)), m.group(1) + "%")
-    bv = (int(m.group(5)), int(m.group(6)), m.group(4) + "%")
+        raise ParseError("耐药性分析未找到「分别有 … 对神经氨酸酶抑制剂敏感性降低」表述")
+    values = re.findall(r"([\d.]+)%（(\d+)/(\d+)）", m.group(1))
 
-    if re.search(r"所有A\(H1N1\)pdm09流感病毒毒株均对神经氨酸酶抑制剂敏感", text):
+    # 新格式把 A(H1N1)pdm09、A(H3N2)、B(Victoria) 三型并列在「分别有」之前，
+    # 需按列出的菌株顺序与数值一一对应；旧格式只有 H3N2 与 B(Victoria) 两段。
+    strains = []
+    ms = re.search(r"在([^，。；]{4,120}?)流感病毒毒株中?$", text[:m.start()])
+    if ms:
+        strains = [s for s in re.split(r"[、和及]", ms.group(1)) if s]
+
+    def kind(name):
+        up = name.upper()
+        if "H1N1" in up:
+            return "h1"
+        if "H3N2" in up:
+            return "h3"
+        if "VICTORIA" in up:
+            return "bv"
+        return None
+
+    picked = {}
+    if len(strains) == len(values):
+        for name, (rate, num, den) in zip(strains, values):
+            key = kind(name)
+            if key and key not in picked:
+                picked[key] = (int(num), int(den), rate + "%")
+    if not picked:
+        if len(values) != 2:
+            raise ParseError("耐药性分析条目数与菌株数不匹配：%s / %s" % (strains, values))
+        picked["h3"] = (int(values[0][1]), int(values[0][2]), values[0][0] + "%")
+        picked["bv"] = (int(values[1][1]), int(values[1][2]), values[1][0] + "%")
+    if "h3" not in picked or "bv" not in picked:
+        raise ParseError("耐药性分析缺少 A(H3N2) 或 B(Victoria) 条目")
+
+    if "h1" in picked:
+        h1 = picked["h1"]
+    elif re.search(r"所有A\(H1N1\)pdm09流感病毒毒株均对神经氨酸酶抑制剂敏感", text):
         h1 = (0, None, "全部敏感")
     else:
         m1 = re.search(r"A\(H1N1\)pdm09[^。]{0,20}?([\d.]+)%（(\d+)/(\d+)）对神经氨酸酶抑制剂敏感性降低", text)
         if not m1:
             raise ParseError("耐药性分析未找到 A(H1N1)pdm09 的敏感/降低表述")
         h1 = (int(m1.group(2)), int(m1.group(3)), m1.group(1) + "%")
+
+    h3 = picked["h3"]
+    bv = picked["bv"]
 
     rows = [
         {"name": "A(H1N1)pdm09 对神经氨酸酶抑制剂", "reduced": h1[0], "total": h1[1], "rate": h1[2]},
@@ -624,8 +659,13 @@ def parse_usa(flat_pages):
     if not m3:
         raise ParseError("美国监测未找到公共卫生实验室数据")
 
-    m4 = re.search(r"在(\d+)份A型中，(\d+)份（([\d.]+)%）进行了亚型分型，其中(\d+)份（([\d.]+)%）为A\(H1N1\)pdm09，(\d+)份（([\d.]+)%）为A\(H3N2\)", text)
+    m4 = re.search(r"在(\d+)份A型中，(\d+)份（([\d.]+)%）进行了亚型分型，其中(.+?)。", text)
     if not m4:
+        raise ParseError("美国监测未找到 A 型亚型构成")
+    detail = m4.group(4)
+    mh1 = re.search(r"(\d+)份（([\d.]+)%）为A\(H1N1\)pdm09", detail)
+    mh3 = re.search(r"(\d+)份（([\d.]+)%）为A\(H3N2\)", detail)
+    if not (mh1 or mh3):
         raise ParseError("美国监测未找到 A 型亚型构成")
 
     m5 = re.search(r"因流感死亡病例占总死亡病例的百分比为([\d.]+)%。本周新报告(\d+)例流感相关儿童死亡，本季累计报告(\d+)例", text)
@@ -640,8 +680,9 @@ def parse_usa(flat_pages):
              m2.group(5), format(int(m2.group(6)), ","), m2.group(7))},
         {"k": "公共卫生实验室", "v": "%s / %s 阳性" % (m3.group(2), m3.group(1)),
          "sub": "A型 %s（%s%%）· B型 %s（%s%%）" % (m3.group(3), m3.group(4), m3.group(5), m3.group(6))},
-        {"k": "A型亚型构成", "v": "A(H1N1)pdm09 %s%%" % m4.group(5),
-         "sub": "%s/%s 份完成分型 · A(H3N2) %s 份" % (m4.group(2), m4.group(1), m4.group(6))},
+        {"k": "A型亚型构成", "v": "A(H1N1)pdm09 %s%%" % (mh1.group(2) if mh1 else "—"),
+         "sub": "%s/%s 份完成分型 · A(H3N2) %s 份" % (
+             m4.group(2), m4.group(1), format(int(mh3.group(1)), ",") if mh3 else "0")},
         {"k": "流感死亡占比", "v": m5.group(1) + "%",
          "sub": "本周新增 %s 例儿童死亡 · 本季累计 %s 例" % (m5.group(2), m5.group(3))},
     ]
@@ -657,7 +698,7 @@ def parse_hk(flat_pages):
 
     m1 = re.search(r"定点普通科诊所呈报的ILI平均比例是([\d.]+)‰，[^，。]*前一周的([\d.]+)‰", text)
     m2 = re.search(r"定点私家医生所报告的ILI平均比例为([\d.]+)‰，[^，。]*前一周的([\d.]+)‰", text)
-    m3 = re.search(r"本周收集(\d+)份呼吸道样本，检出(\d+)份（([\d.]+)%）流感阳性样本，已分型的流感阳性样本包括(\d+)份（(\d+)%）A\(H1\)、(\d+)份（(\d+)%）A\(H3\)和(\d+)份（(\d+)%）B型流感", text)
+    m3 = re.search(r"本周收集(\d+)份呼吸道样本，检出(\d+)份（([\d.]+)%）流感阳性样本，已分型的流感阳性样本包括(\d+)份（([\d.]+)%）A\(H1\)[、，](\d+)份（([\d.]+)%）A\(H3\)和(\d+)份（([\d.]+)%）B型流感", text)
     # 与基线的关系可能是「低于/高于/持平于」，不能写死为某一种
     m4 = re.search(r"主要诊断为流感的入院率为([\d.]+)[^，。]*，[^，。]*?前一周的([\d.]+)[^，。]*?，"
                    r"(?:低于|高于|持平于|处于|相当于)([\d.]+)的基线水平", text)
