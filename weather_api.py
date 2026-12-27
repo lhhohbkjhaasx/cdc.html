@@ -244,8 +244,9 @@ def get_7day(html):
     return days
 
 
-def fetch_all():
+def fetch_cn_all():
     results = []
+    skipped = []
     for name, code, region in CITIES:
         days7, dz, dz_raw, today_hum = None, None, None, None
         try:
@@ -269,7 +270,7 @@ def fetch_all():
             pass
         time.sleep(0.12)
         if not days7:
-            print(f"跳过 {name}：7 日预报解析失败", file=sys.stderr)
+            skipped.append(name)
             continue
 
         today_high = dz.get("temp", "") if dz else ""
@@ -293,10 +294,24 @@ def fetch_all():
                 "label2": calc["label"], "color": calc["color"],
             })
         results.append({"name": name, "region": region, "days": day_list})
-    if not results:
-        print("中国天气网全部失败，回退 Open-Meteo 全球源", file=sys.stderr)
-        return fetch_all_openmeteo()
+    if skipped:
+        print("中国天气网不可用 %d/%d 城（首例：%s），由备用源补齐"
+              % (len(skipped), len(CITIES), skipped[0]), file=sys.stderr)
     return results
+
+
+def fetch_all():
+    """优先中国天气网，失败的城市用 Open-Meteo 补齐，并返回真实数据来源。"""
+    cn = fetch_cn_all()
+    if len(cn) >= len(CITIES):
+        return cn, "中国天气网 weather.com.cn（中国气象局公共气象服务）"
+    om = fetch_all_openmeteo()
+    if not cn:
+        return om, "Open-Meteo 全球源（中国天气网不可用，已自动回退）"
+    have = {r["name"] for r in cn}
+    by_name = {r["name"]: r for r in om}
+    merged = cn + [by_name[c[0]] for c in CITIES if c[0] not in have and c[0] in by_name]
+    return merged, "中国天气网 + Open-Meteo（%d 城回退备用源）" % (len(merged) - len(cn))
 
 
 def dumps_js(payload):
@@ -395,12 +410,13 @@ def main():
     root = Path(args.root)
     html_path = Path(args.html) if args.html else root / "index.html"
 
+    cities, source = fetch_all()
     payload = {
-        "source": "中国天气网 weather.com.cn（中国气象局公共气象服务）",
+        "source": source,
         "fetched": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M"),
         "note": "指数依据每日最低气温、昼夜温差、空气湿度、风力与天气现象综合估算；未来日期湿度按天气现象估算，仅供生活参考，不构成医学建议。",
         "defaultCity": "北京",
-        "cities": fetch_all(),
+        "cities": cities,
     }
     json_text = dumps_js(payload)
 
