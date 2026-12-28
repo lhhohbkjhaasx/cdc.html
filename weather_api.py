@@ -58,6 +58,18 @@ CITY_COORDS = {
     "南宁": (22.8170, 108.3665),
 }
 
+# 中国气象局 weather.cma.cn 站点号（WMO 站号），逐城按经纬度校验误差 ≤ 65km：
+# 天津=西青站、石家庄=鹿泉站、太原=榆次站、西安=鄠邑站、成都=双流站、
+# 重庆=沙坪坝站、上海=徐家汇站、长沙=长沙市站，均为该市官方代表站。
+CMA_STATIONS = {
+    "北京": "54511", "天津": "54527", "石家庄": "53698", "太原": "53776",
+    "哈尔滨": "50953", "沈阳": "54342", "西安": "57132", "兰州": "52889",
+    "乌鲁木齐": "51463", "成都": "56288", "重庆": "57516", "昆明": "56778",
+    "武汉": "57494", "长沙": "57679", "郑州": "57083", "上海": "58367",
+    "南京": "58238", "杭州": "58457", "广州": "59287", "深圳": "59493",
+    "南宁": "59431",
+}
+
 # WMO 天气代码 → 中文天气现象（与中国天气网口径尽量对齐，供感冒指数估算）
 WMO_WEATHER = {
     0: "晴", 1: "晴", 2: "多云", 3: "阴",
@@ -244,6 +256,58 @@ def get_7day(html):
     return days
 
 
+def fetch_cma_all():
+    """中国气象局 weather.cma.cn 官方 7 日预报（首选主源）。"""
+    results = []
+    for name, _code, region in CITIES:
+        sid = CMA_STATIONS.get(name)
+        if not sid:
+            continue
+        try:
+            obj = json.loads(get_utf8(
+                f"https://weather.cma.cn/api/weather/view?stationid={sid}",
+                "https://weather.cma.cn/", timeout=25))
+            pack = obj.get("data") or {}
+            daily = pack.get("daily") or []
+            has_alarm = bool(pack.get("alarm"))
+            # 个别站点数据会长期不更新，首日偏离今天超过 1 天即视为陈旧，交给备用源
+            if not daily:
+                continue
+            first_day = datetime.strptime(daily[0]["date"], "%Y/%m/%d").date()
+            if abs((first_day - datetime.now(TZ_CN).date()).days) > 1:
+                continue
+        except Exception:
+            continue
+        day_list = []
+        for i, d in enumerate(daily[:7]):
+            try:
+                dt = datetime.strptime(d["date"], "%Y/%m/%d")
+                high = float(d["high"])
+                low = float(d["low"])
+                weather = (d.get("dayText") or "晴").strip()
+                wind_dir = (d.get("dayWindDirection") or "").strip()
+                wind_scale = (d.get("dayWindScale") or "").strip()
+                wl = parse_wind_level(wind_scale)
+                wind_str = " ".join(x for x in (wind_dir, wind_scale) if x) or "微风"
+                hum = estimate_humidity(weather)
+            except (KeyError, TypeError, ValueError):
+                continue
+            calc = score_index(low, high, weather, wl, hum, i == 0 and has_alarm)
+            day_list.append({
+                "label": cn_day_label(dt, i), "weather": weather,
+                "high": round(high), "low": round(low),
+                "humidity": round(hum), "wind": wind_str,
+                "index": calc["index"], "level": calc["level"],
+                "label2": calc["label"], "color": calc["color"],
+            })
+        if day_list:
+            results.append({"name": name, "region": region, "days": day_list})
+        time.sleep(0.05)
+    if not results:
+        raise RuntimeError("气象局源全部抓取失败")
+    return results
+
+
 def fetch_cn_all():
     results = []
     skipped = []
@@ -301,17 +365,37 @@ def fetch_cn_all():
 
 
 def fetch_all():
-    """优先中国天气网，失败的城市用 Open-Meteo 补齐，并返回真实数据来源。"""
-    cn = fetch_cn_all()
-    if len(cn) >= len(CITIES):
-        return cn, "中国天气网 weather.com.cn（中国气象局公共气象服务）"
-    om = fetch_all_openmeteo()
-    if not cn:
-        return om, "Open-Meteo 全球源（中国天气网不可用，已自动回退）"
-    have = {r["name"] for r in cn}
-    by_name = {r["name"]: r for r in om}
-    merged = cn + [by_name[c[0]] for c in CITIES if c[0] not in have and c[0] in by_name]
-    return merged, "中国天气网 + Open-Meteo（%d 城回退备用源）" % (len(merged) - len(cn))
+    """按 气象局 → 中国天气网 → Open-Meteo 的顺序按城市补齐，并返回真实数据来源。"""
+    merged, sources = [], []
+    for label, fn in (("中国气象局 weather.cma.cn", fetch_cma_all),
+                      ("中国天气网 weather.com.cn", fetch_cn_all)):
+        have = {r["name"] for r in merged}
+        if len(have) >= len(CITIES):
+            break
+        try:
+            rows = [r for r in fn() if r["name"] not in have]
+        except Exception:
+            rows = []
+        if rows:
+            merged += rows
+            sources.append(label)
+    if len(merged) < len(CITIES):
+        have = {r["name"] for r in merged}
+        try:
+            rows = [r for r in fetch_all_openmeteo() if r["name"] not in have]
+        except Exception:
+            rows = []
+        if rows:
+            merged += rows
+            sources.append("Open-Meteo 全球源")
+    order = {c[0]: i for i, c in enumerate(CITIES)}
+    merged.sort(key=lambda r: order.get(r["name"], 999))
+    if not merged:
+        raise RuntimeError("所有天气数据源均抓取失败")
+    src = " + ".join(sources)
+    if len(sources) > 1:
+        src += "（按城市混合回退）"
+    return merged, src
 
 
 def dumps_js(payload):
