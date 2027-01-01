@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: pages-refresh
@@ -26,7 +27,9 @@ jobs:
         continue-on-error: true
         run: python weather_api.py
       - name: 检查并追加最新一期流感周报
-        run: python flu_report.py
+        id: flu
+        continue-on-error: true
+        run: python flu_report.py 2>&1 | tee flu_error.log
       - name: 提交变更
         run: |
           git config user.name 'github-actions[bot]'
@@ -38,3 +41,39 @@ jobs:
             git commit -m "chore: refresh data $(date -u '+%Y-%m-%d %H:%M')Z"
             git push
           fi
+      - name: 恢复后关闭通知
+        if: steps.flu.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for NUM in $(gh issue list --state open --search '周报解析失败 in:title' --json number --jq '.[].number'); do
+            gh issue close "$NUM" --comment "新版式已适配，本次运行已成功补录，自动关闭。"
+          done
+      - name: 周报解析失败通知
+        if: steps.flu.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ERR=$(grep -o '解析失败[^"]*' flu_error.log | head -1)
+          if [ -z "$ERR" ]; then ERR=$(tail -n 15 flu_error.log); fi
+          FENCE=$(printf '\x60\x60\x60')
+          TITLE='周报解析失败：新版式需适配'
+          {
+            echo "**最近失败时间**：$(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "**运行日志**：$RUN_URL"
+            echo ""
+            echo "$FENCE"
+            echo "$ERR"
+            echo "$FENCE"
+            echo ""
+            echo "页面仍在展示上一期数据（旧数据未受影响）。修好解析后，下一次定时运行会自动补齐并关闭本 Issue。"
+          } > issue_body.md
+          NUM=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$NUM" ] && [ "$NUM" != "null" ]; then
+            gh issue comment "$NUM" --body-file issue_body.md
+            echo "已在既有 Issue #$NUM 追加评论"
+          else
+            gh issue create --title "$TITLE" --body-file issue_body.md
+          fi
+          exit 1
