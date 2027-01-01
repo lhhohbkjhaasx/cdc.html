@@ -267,8 +267,13 @@ def build_lab(table):
 
 
 def parse_antigen(flat_pages, tables_pages):
-    idx = page_index(flat_pages, "以实验日期统计", 8)
-    text = flat_pages[idx]
+    # 摘要页也含「以实验日期统计」，必须挑正文页（含「对 N 株」分块）以免误取摘要
+    idx = next((i for i, t in enumerate(flat_pages)
+                if "以实验日期统计" in t and re.search(r"对\d+株", t)), None)
+    if idx is None:
+        idx = page_index(flat_pages, "以实验日期统计", 8)
+    # 抗原性段落可能跨页（如第 941 期），拼接下一页避免条目被截断
+    text = flat_pages[idx] + (flat_pages[idx + 1] if idx + 1 < len(flat_pages) else "")
     m = re.search(r"(\d{4}年\d{1,2}月\d{1,2}日)[-－—](\d{4}年\d{1,2}月\d{1,2}日)（以实验日期统计）", text)
     if not m:
         raise ParseError("抗原性分析未找到统计区间")
@@ -284,7 +289,7 @@ def parse_antigen(flat_pages, tables_pages):
         total = int(mb.group(1))
         subtype = mb.group(2)
         similar, low = {}, {}
-        for mm in re.finditer(r"(\d+)株（([\d.]+)%）为([^，。；]+?)的(类似株|低反应株)", block):
+        for mm in re.finditer(r"(\d+)株（([\d.]+)%）(?:均)?为([^，。；]+?)的(类似株|低反应株)", block):
             n, rate, strain, kind = int(mm.group(1)), float(mm.group(2)), mm.group(3), mm.group(4)
             (similar if kind == "类似株" else low)[strain] = (n, rate)
         for strain, (n, rate) in similar.items():
